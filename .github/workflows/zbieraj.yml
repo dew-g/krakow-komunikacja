@@ -1,0 +1,28 @@
+name: Zbieraj opóźnienia
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"    # co 10 minut (GitHub potrafi to opóźnić o kilka minut)
+    - cron: "17 2 * * *"      # raz na dobę ok. 3:17 w nocy: odśwież rozkład jazdy
+  workflow_dispatch:           # przycisk "Run workflow" do ręcznego uruchomienia
+
+jobs:
+  zbieraj:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Odśwież rozkład (raz na dobę lub ręcznie)
+        if: github.event.schedule == '17 2 * * *' || github.event_name == 'workflow_dispatch'
+        run: python laduj_rozklad.py
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      - name: Zapisz opóźnienia
+        run: python zbieraj.py
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
