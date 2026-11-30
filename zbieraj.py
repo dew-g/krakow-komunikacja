@@ -1,5 +1,8 @@
 """Pobiera aktualne opóźnienia z GTFS-Realtime ZTP Kraków i zapisuje je do bazy."""
 import os
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import psycopg2
 import requests
@@ -7,64 +10,119 @@ from google.transit import gtfs_realtime_pb2
 from psycopg2.extras import execute_values
 
 # Adresy plików z opóźnieniami (A = autobusy MPK, T = tramwaje, M = trzecia grupa linii z serwera ZTP).
-# Sprawdź aktualne nazwy plików na https://gtfs.ztp.krakow.pl i popraw, jeśli się różnią.
 FEEDY = {
     "A": "https://gtfs.ztp.krakow.pl/TripUpdates_A.pb",
     "T": "https://gtfs.ztp.krakow.pl/TripUpdates_T.pb",
     "M": "https://gtfs.ztp.krakow.pl/TripUpdates_M.pb",
 }
+KRAKOW = ZoneInfo("Europe/Warsaw")
 
 
-def opoznienie_z(update):
-    """Zwraca (stop_id, opóźnienie w sekundach) dla pierwszego przystanku, który ma opóźnienie."""
-    for stu in update.stop_time_update:
-        if stu.HasField("arrival") and stu.arrival.HasField("delay"):
-            return stu.stop_id or None, stu.arrival.delay
-        if stu.HasField("departure") and stu.departure.HasField("delay"):
-            return stu.stop_id or None, stu.departure.delay
-    if update.HasField("delay"):  # niektóre feedy podają opóźnienie dla całego kursu
-        return None, update.delay
+def czas_zdarzenia(stu):
+    """Prognozowana godzina przyjazdu (albo odjazdu) na przystanek, jako znacznik czasu Unix."""
+    if stu.HasField("arrival") and stu.arrival.time > 0:
+        return stu.arrival.time
+    if stu.HasField("departure") and stu.departure.time > 0:
+        return stu.departure.time
+    return None
+
+
+def najblizszy_przystanek(tu, teraz):
+    """Pierwszy przystanek, którego pojazd jeszcze nie minął (czas zdarzenia >= teraz)."""
+    for stu in tu.stop_time_update:
+        t = czas_zdarzenia(stu)
+        if t is not None and t >= teraz:
+            return stu, t
     return None, None
 
 
-def pobierz(zrodlo, url):
+def opoznienie_z_rozkladu(rozklad, trip_id, stop_id, prognoza):
+    """Dla tramwajów: opóźnienie = prognozowana godzina - godzina z rozkładu.
+
+    Zwraca (opóźnienie w sekundach, numer przystanku w kursie) albo (None, None)."""
+    najlepsze = (None, None)
+    for seq, przyjazd, odjazd in rozklad.get((trip_id, stop_id), []):
+        plan = przyjazd if przyjazd is not None else odjazd
+        if plan is None:
+            continue
+        # Godziny w rozkładzie liczą się od północy "dnia rozkładowego": sprawdzamy dziś i wczoraj
+        dzien = datetime.fromtimestamp(prognoza, KRAKOW).date()
+        for d in (dzien, dzien - timedelta(days=1)):
+            polnoc = datetime(d.year, d.month, d.day, tzinfo=KRAKOW)
+            roznica = prognoza - int((polnoc + timedelta(seconds=plan)).timestamp())
+            if abs(roznica) < 3 * 3600 and (najlepsze[0] is None or abs(roznica) < abs(najlepsze[0])):
+                najlepsze = (roznica, seq)
+    return najlepsze
+
+
+def pobierz_feed(url):
     odp = requests.get(url, timeout=30)
     odp.raise_for_status()
     feed = gtfs_realtime_pb2.FeedMessage()
     feed.ParseFromString(odp.content)
+    return feed
 
-    # PODGLĄD (tymczasowo): pokaż w logu, jak wyglądają 2 pierwsze kursy z tego feedu
-    print(f"--- PODGLĄD {zrodlo} ---")
-    for encja in [e for e in feed.entity if e.HasField("trip_update")][:2]:
-        print(encja)
+
+def wczytaj_rozklad_t(cur, trip_ids):
+    """Pobiera z bazy godziny z rozkładu tylko dla kursów, które są teraz w feedzie tramwajów."""
+    cur.execute(
+        "SELECT trip_id, stop_id, stop_sequence, przyjazd_sek, odjazd_sek FROM rozklad_t WHERE trip_id = ANY(%s)",
+        (list(trip_ids),),
+    )
+    rozklad = {}
+    for trip_id, stop_id, seq, przyjazd, odjazd in cur.fetchall():
+        rozklad.setdefault((trip_id, stop_id), []).append((seq, przyjazd, odjazd))
+    return rozklad
+
+
+def przetworz(zrodlo, feed, cur):
+    teraz = feed.header.timestamp or int(time.time())
+    kursy = [e.trip_update for e in feed.entity if e.HasField("trip_update")]
+    rozklad = wczytaj_rozklad_t(cur, {tu.trip.trip_id for tu in kursy}) if zrodlo == "T" else {}
 
     wiersze = []
-    for encja in feed.entity:
-        if not encja.HasField("trip_update"):
-            continue
-        tu = encja.trip_update
-        stop_id, opoznienie = opoznienie_z(tu)
-        wiersze.append((zrodlo, tu.trip.trip_id, tu.trip.route_id or None, stop_id, opoznienie))
+    for tu in kursy:
+        stu, prognoza = najblizszy_przystanek(tu, teraz)
+        if stu is None:
+            continue  # kurs już się zakończył
+
+        if zrodlo == "T":
+            opoznienie, seq = opoznienie_z_rozkladu(rozklad, tu.trip.trip_id, stu.stop_id, prognoza)
+        else:
+            seq = stu.stop_sequence or None
+            if stu.HasField("arrival") and stu.arrival.HasField("delay"):
+                opoznienie = stu.arrival.delay
+            elif stu.HasField("departure") and stu.departure.HasField("delay"):
+                opoznienie = stu.departure.delay
+            else:
+                opoznienie = None
+
+        if seq == 1:
+            continue  # kurs jeszcze nie wyruszył z pierwszego przystanku: to tylko rozkład, nie pomiar
+
+        wiersze.append((zrodlo, tu.trip.trip_id, tu.trip.route_id or None, stu.stop_id or None, seq, opoznienie))
     return wiersze
 
 
 def main():
-    wszystkie = []
-    for zrodlo, url in FEEDY.items():
-        try:
-            w = pobierz(zrodlo, url)
-            print(f"{zrodlo}: {len(w)} kursów")
-            wszystkie.extend(w)
-        except Exception as e:  # jeden feed nie działa? zapisz drugi
-            print(f"{zrodlo}: błąd - {e}")
-
-    if not wszystkie:
-        raise SystemExit("Nic nie pobrano - sprawdź adresy FEEDY.")
-
     with psycopg2.connect(os.environ["DATABASE_URL"]) as conn, conn.cursor() as cur:
+        wszystkie = []
+        for zrodlo, url in FEEDY.items():
+            try:
+                w = przetworz(zrodlo, pobierz_feed(url), cur)
+                z_opoznieniem = sum(1 for x in w if x[-1] is not None)
+                print(f"{zrodlo}: {len(w)} kursów w trasie, {z_opoznieniem} z opóźnieniem")
+                wszystkie.extend(w)
+            except Exception as e:  # jeden feed nie działa? zapisz pozostałe
+                conn.rollback()
+                print(f"{zrodlo}: błąd - {e}")
+
+        if not wszystkie:
+            raise SystemExit("Nic nie pobrano - sprawdź adresy FEEDY.")
+
         execute_values(
             cur,
-            "INSERT INTO opoznienia (zrodlo, trip_id, route_id, stop_id, opoznienie_sek) VALUES %s",
+            "INSERT INTO opoznienia (zrodlo, trip_id, route_id, stop_id, stop_sequence, opoznienie_sek) VALUES %s",
             wszystkie,
         )
     print(f"Zapisano {len(wszystkie)} wierszy.")
