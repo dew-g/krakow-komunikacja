@@ -33,6 +33,11 @@ def pobierz(zrodlo, url):
     feed = gtfs_realtime_pb2.FeedMessage()
     feed.ParseFromString(odp.content)
 
+    # PODGLĄD (tymczasowo): pokaż w logu, jak wyglądają 2 pierwsze kursy z tego feedu
+    print(f"--- PODGLĄD {zrodlo} ---")
+    for encja in [e for e in feed.entity if e.HasField("trip_update")][:2]:
+        print(encja)
+
     wiersze = []
     for encja in feed.entity:
         if not encja.HasField("trip_update"):
