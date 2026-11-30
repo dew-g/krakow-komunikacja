@@ -76,7 +76,9 @@ def wczytaj_rozklad_t(cur, trip_ids):
 
 
 def przetworz(zrodlo, feed, cur):
-    teraz = feed.header.timestamp or int(time.time())
+    teraz = int(time.time())  # zegar serwera GitHuba (nagłówek feedu bywa niewiarygodny)
+    print(f"{zrodlo}: czas w nagłówku feedu {feed.header.timestamp}, teraz {teraz}")
+    pominiete = {"zakończone": 0, "jeszcze nie wyruszyły": 0}
     kursy = [e.trip_update for e in feed.entity if e.HasField("trip_update")]
     rozklad = wczytaj_rozklad_t(cur, {tu.trip.trip_id for tu in kursy}) if zrodlo == "T" else {}
 
@@ -84,7 +86,8 @@ def przetworz(zrodlo, feed, cur):
     for tu in kursy:
         stu, prognoza = najblizszy_przystanek(tu, teraz)
         if stu is None:
-            continue  # kurs już się zakończył
+            pominiete["zakończone"] += 1  # kurs już się zakończył
+            continue
 
         if zrodlo == "T":
             opoznienie, seq = opoznienie_z_rozkladu(rozklad, tu.trip.trip_id, stu.stop_id, prognoza)
@@ -98,9 +101,11 @@ def przetworz(zrodlo, feed, cur):
                 opoznienie = None
 
         if seq == 1:
-            continue  # kurs jeszcze nie wyruszył z pierwszego przystanku: to tylko rozkład, nie pomiar
+            pominiete["jeszcze nie wyruszyły"] += 1  # to tylko rozkład, nie pomiar
+            continue
 
         wiersze.append((zrodlo, tu.trip.trip_id, tu.trip.route_id or None, stu.stop_id or None, seq, opoznienie))
+    print(f"{zrodlo}: pominięte kursy {pominiete}")
     return wiersze
 
 
