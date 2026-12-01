@@ -2,14 +2,19 @@ name: Zbieraj opóźnienia
 
 on:
   schedule:
-    - cron: "*/10 * * * *"    # co 10 minut (GitHub potrafi to opóźnić o kilka minut)
-    - cron: "17 2 * * *"      # raz na dobę ok. 3:17 w nocy: odśwież rozkład jazdy
+    - cron: "7,37 * * * *"    # co 30 minut (GitHub i tak potrafi to opóźnić)
   workflow_dispatch:           # przycisk "Run workflow" do ręcznego uruchomienia
+
+# Uruchomienia ustawiają się w kolejce zamiast działać równocześnie.
+# Każde robi 5 pomiarów co 10 minut (ok. 45 min), więc kolejne przejmuje pałeczkę.
+concurrency:
+  group: zbieraj
+  cancel-in-progress: false
 
 jobs:
   zbieraj:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 58
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,12 +22,18 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
-      - name: Odśwież rozkład (raz na dobę lub ręcznie)
-        if: github.event.schedule == '17 2 * * *' || github.event_name == 'workflow_dispatch'
-        run: python laduj_rozklad.py
+      - name: Odśwież rozkład (w nocy ok. 3:00 lub przy ręcznym uruchomieniu)
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$(TZ=Europe/Warsaw date +%H)" = "03" ]; then
+            python laduj_rozklad.py
+          else
+            echo "Pomijam - rozkład odświeżamy w nocy ok. 3:00"
+          fi
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-      - name: Zapisz opóźnienia
+      - name: Zapisz opóźnienia (5 pomiarów co 10 minut)
         run: python zbieraj.py
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          POWTORZENIA: "5"
+          PRZERWA_SEK: "600"
