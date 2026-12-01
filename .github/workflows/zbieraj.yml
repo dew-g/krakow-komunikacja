@@ -32,7 +32,7 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
       - name: Zapisz opóźnienia (5 pomiarów co 10 minut)
-        run: python zbieraj.py
+        run: python -u zbieraj.py
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           POWTORZENIA: "5"
