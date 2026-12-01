@@ -104,33 +104,63 @@ def przetworz(zrodlo, feed, cur):
             pominiete["jeszcze nie wyruszyły"] += 1  # to tylko rozkład, nie pomiar
             continue
 
+        # PODGLĄD (tymczasowo): pokaż 1 kurs w trasie, dla którego nie udało się ustalić opóźnienia
+        if opoznienie is None and not pominiete.get("pokazano"):
+            pominiete["pokazano"] = 1
+            print(f"--- PODGLĄD {zrodlo}: kurs w trasie bez opóźnienia (teraz = {teraz}) ---")
+            print(tu)
+
         wiersze.append((zrodlo, tu.trip.trip_id, tu.trip.route_id or None, stu.stop_id or None, seq, opoznienie))
     print(f"{zrodlo}: pominięte kursy {pominiete}")
     return wiersze
 
 
+def zbierz_raz():
+    """Jeden pomiar: pobiera wszystkie feedy i zapisuje wynik do bazy."""
+    conn = psycopg2.connect(os.environ["DATABASE_URL"])
+    try:
+        with conn, conn.cursor() as cur:
+            wszystkie = []
+            for zrodlo, url in FEEDY.items():
+                try:
+                    w = przetworz(zrodlo, pobierz_feed(url), cur)
+                    z_opoznieniem = sum(1 for x in w if x[-1] is not None)
+                    print(f"{zrodlo}: {len(w)} kursów w trasie, {z_opoznieniem} z opóźnieniem")
+                    wszystkie.extend(w)
+                except Exception as e:  # jeden feed nie działa? zapisz pozostałe
+                    conn.rollback()
+                    print(f"{zrodlo}: błąd - {e}")
+
+            if not wszystkie:
+                raise RuntimeError("Nic nie pobrano - sprawdź adresy FEEDY.")
+
+            execute_values(
+                cur,
+                "INSERT INTO opoznienia (zrodlo, trip_id, route_id, stop_id, stop_sequence, opoznienie_sek) VALUES %s",
+                wszystkie,
+            )
+        print(f"Zapisano {len(wszystkie)} wierszy.")
+    finally:
+        conn.close()
+
+
 def main():
-    with psycopg2.connect(os.environ["DATABASE_URL"]) as conn, conn.cursor() as cur:
-        wszystkie = []
-        for zrodlo, url in FEEDY.items():
-            try:
-                w = przetworz(zrodlo, pobierz_feed(url), cur)
-                z_opoznieniem = sum(1 for x in w if x[-1] is not None)
-                print(f"{zrodlo}: {len(w)} kursów w trasie, {z_opoznieniem} z opóźnieniem")
-                wszystkie.extend(w)
-            except Exception as e:  # jeden feed nie działa? zapisz pozostałe
-                conn.rollback()
-                print(f"{zrodlo}: błąd - {e}")
-
-        if not wszystkie:
-            raise SystemExit("Nic nie pobrano - sprawdź adresy FEEDY.")
-
-        execute_values(
-            cur,
-            "INSERT INTO opoznienia (zrodlo, trip_id, route_id, stop_id, stop_sequence, opoznienie_sek) VALUES %s",
-            wszystkie,
-        )
-    print(f"Zapisano {len(wszystkie)} wierszy.")
+    # Jedno uruchomienie na GitHubie robi kilka pomiarów co 10 minut,
+    # bo GitHub uruchamia zaplanowane zadania nieregularnie (nawet co 2 godziny).
+    powtorzenia = int(os.environ.get("POWTORZENIA", "1"))
+    przerwa = int(os.environ.get("PRZERWA_SEK", "600"))
+    udane = 0
+    for i in range(powtorzenia):
+        if i > 0:
+            time.sleep(przerwa)
+        print(f"=== Pomiar {i + 1} z {powtorzenia} ===")
+        try:
+            zbierz_raz()
+            udane += 1
+        except Exception as e:  # jeden nieudany pomiar nie przerywa kolejnych
+            print(f"Pomiar nieudany: {e}")
+    if udane == 0:
+        raise SystemExit("Żaden pomiar się nie udał.")
 
 
 if __name__ == "__main__":
