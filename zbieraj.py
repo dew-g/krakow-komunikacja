@@ -1,6 +1,9 @@
 """Pobiera aktualne opóźnienia z GTFS-Realtime ZTP Kraków i zapisuje je do bazy."""
+import csv
+import io
 import os
 import time
+import zipfile
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -15,7 +18,37 @@ FEEDY = {
     "T": "https://gtfs.ztp.krakow.pl/TripUpdates_T.pb",
     "M": "https://gtfs.ztp.krakow.pl/TripUpdates_M.pb",
 }
+# Rozkłady jazdy: potrzebne tam, gdzie feed podaje tylko godzinę, a nie gotowe opóźnienie
+# (tramwaje zawsze, autobusy MPK w trasie prawie zawsze).
+ROZKLADY = {
+    "A": "https://gtfs.ztp.krakow.pl/GTFS_KRK_A.zip",
+    "T": "https://gtfs.ztp.krakow.pl/GTFS_KRK_T.zip",
+}
 KRAKOW = ZoneInfo("Europe/Warsaw")
+
+
+def na_sekundy(hhmmss):
+    """'25:10:00' -> liczba sekund od północy dnia rozkładowego (GTFS pozwala na godziny > 24)."""
+    if not hhmmss:
+        return None
+    h, m, sek = (int(x) for x in hhmmss.strip().split(":"))
+    return h * 3600 + m * 60 + sek
+
+
+def wczytaj_rozklad(url):
+    """Pobiera plik GTFS i buduje słownik (kurs, przystanek) -> [(nr przystanku, przyjazd, odjazd)].
+
+    Rozkład trzymamy w pamięci przez całe uruchomienie (kilka godzin), zamiast zapisywać go w bazie,
+    bo rozkład autobusów ma ok. 2 mln wierszy i nie zmieściłby się w darmowym planie Supabase."""
+    odp = requests.get(url, timeout=120)
+    odp.raise_for_status()
+    rozklad = {}
+    with zipfile.ZipFile(io.BytesIO(odp.content)) as z, z.open("stop_times.txt") as f:
+        for r in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            rozklad.setdefault((r["trip_id"], r["stop_id"]), []).append(
+                (int(r["stop_sequence"]), na_sekundy(r.get("arrival_time")), na_sekundy(r.get("departure_time")))
+            )
+    return rozklad
 
 
 def czas_zdarzenia(stu):
@@ -37,7 +70,7 @@ def najblizszy_przystanek(tu, teraz):
 
 
 def opoznienie_z_rozkladu(rozklad, trip_id, stop_id, prognoza):
-    """Dla tramwajów: opóźnienie = prognozowana godzina - godzina z rozkładu.
+    """Gdy feed nie podaje opóźnienia: opóźnienie = prognozowana godzina - godzina z rozkładu.
 
     Zwraca (opóźnienie w sekundach, numer przystanku w kursie) albo (None, None)."""
     najlepsze = (None, None)
@@ -63,59 +96,51 @@ def pobierz_feed(url):
     return feed
 
 
-def wczytaj_rozklad_t(cur, trip_ids):
-    """Pobiera z bazy godziny z rozkładu tylko dla kursów, które są teraz w feedzie tramwajów."""
-    cur.execute(
-        "SELECT trip_id, stop_id, stop_sequence, przyjazd_sek, odjazd_sek FROM rozklad_t WHERE trip_id = ANY(%s)",
-        (list(trip_ids),),
-    )
-    rozklad = {}
-    for trip_id, stop_id, seq, przyjazd, odjazd in cur.fetchall():
-        rozklad.setdefault((trip_id, stop_id), []).append((seq, przyjazd, odjazd))
-    return rozklad
+def opoznienie_z_feedu(stu):
+    """Gotowe opóźnienie podane przez przewoźnika (w sekundach) albo None."""
+    if stu.HasField("arrival") and stu.arrival.HasField("delay"):
+        return stu.arrival.delay
+    if stu.HasField("departure") and stu.departure.HasField("delay"):
+        return stu.departure.delay
+    return None
 
 
-def przetworz(zrodlo, feed, cur):
+def przetworz(zrodlo, feed, rozklad):
     teraz = int(time.time())  # zegar serwera GitHuba (nagłówek feedu bywa niewiarygodny)
-    print(f"{zrodlo}: czas w nagłówku feedu {feed.header.timestamp}, teraz {teraz}")
     pominiete = {"zakończone": 0, "jeszcze nie wyruszyły": 0}
-    kursy = [e.trip_update for e in feed.entity if e.HasField("trip_update")]
-    rozklad = wczytaj_rozklad_t(cur, {tu.trip.trip_id for tu in kursy}) if zrodlo == "T" else {}
+    licznik = {"z feedu": 0, "z rozkładu": 0, "brak": 0}
 
     wiersze = []
-    for tu in kursy:
+    for e in feed.entity:
+        if not e.HasField("trip_update"):
+            continue
+        tu = e.trip_update
         stu, prognoza = najblizszy_przystanek(tu, teraz)
         if stu is None:
             pominiete["zakończone"] += 1  # kurs już się zakończył
             continue
 
-        if zrodlo == "T":
-            opoznienie, seq = opoznienie_z_rozkladu(rozklad, tu.trip.trip_id, stu.stop_id, prognoza)
+        seq = stu.stop_sequence or None
+        opoznienie = opoznienie_z_feedu(stu)
+        if opoznienie is not None:
+            licznik["z feedu"] += 1
+        elif rozklad:
+            opoznienie, seq_z_rozkladu = opoznienie_z_rozkladu(rozklad, tu.trip.trip_id, stu.stop_id, prognoza)
+            seq = seq or seq_z_rozkladu
+            licznik["z rozkładu" if opoznienie is not None else "brak"] += 1
         else:
-            seq = stu.stop_sequence or None
-            if stu.HasField("arrival") and stu.arrival.HasField("delay"):
-                opoznienie = stu.arrival.delay
-            elif stu.HasField("departure") and stu.departure.HasField("delay"):
-                opoznienie = stu.departure.delay
-            else:
-                opoznienie = None
+            licznik["brak"] += 1
 
         if seq == 1:
             pominiete["jeszcze nie wyruszyły"] += 1  # to tylko rozkład, nie pomiar
             continue
 
-        # PODGLĄD (tymczasowo): pokaż 1 kurs w trasie, dla którego nie udało się ustalić opóźnienia
-        if opoznienie is None and not pominiete.get("pokazano"):
-            pominiete["pokazano"] = 1
-            print(f"--- PODGLĄD {zrodlo}: kurs w trasie bez opóźnienia (teraz = {teraz}) ---")
-            print(tu)
-
         wiersze.append((zrodlo, tu.trip.trip_id, tu.trip.route_id or None, stu.stop_id or None, seq, opoznienie))
-    print(f"{zrodlo}: pominięte kursy {pominiete}")
+    print(f"{zrodlo}: pominięte {pominiete}, źródło opóźnienia {licznik}")
     return wiersze
 
 
-def zbierz_raz():
+def zbierz_raz(rozklady):
     """Jeden pomiar: pobiera wszystkie feedy i zapisuje wynik do bazy."""
     conn = psycopg2.connect(os.environ["DATABASE_URL"])
     try:
@@ -123,7 +148,7 @@ def zbierz_raz():
             wszystkie = []
             for zrodlo, url in FEEDY.items():
                 try:
-                    w = przetworz(zrodlo, pobierz_feed(url), cur)
+                    w = przetworz(zrodlo, pobierz_feed(url), rozklady.get(zrodlo))
                     z_opoznieniem = sum(1 for x in w if x[-1] is not None)
                     print(f"{zrodlo}: {len(w)} kursów w trasie, {z_opoznieniem} z opóźnieniem")
                     wszystkie.extend(w)
@@ -149,13 +174,21 @@ def main():
     # bo GitHub uruchamia zaplanowane zadania nieregularnie (nawet co 2 godziny).
     powtorzenia = int(os.environ.get("POWTORZENIA", "1"))
     przerwa = int(os.environ.get("PRZERWA_SEK", "600"))
+    rozklady = {}
+    for zrodlo, url in ROZKLADY.items():
+        try:
+            rozklady[zrodlo] = wczytaj_rozklad(url)
+            print(f"Rozkład {zrodlo}: {len(rozklady[zrodlo])} par kurs-przystanek")
+        except Exception as e:  # bez rozkładu zapiszemy tylko opóźnienia podane w feedzie
+            print(f"Rozkład {zrodlo}: błąd - {e}")
+
     udane = 0
     for i in range(powtorzenia):
         if i > 0:
             time.sleep(przerwa)
         print(f"=== Pomiar {i + 1} z {powtorzenia} ===")
         try:
-            zbierz_raz()
+            zbierz_raz(rozklady)
             udane += 1
         except Exception as e:  # jeden nieudany pomiar nie przerywa kolejnych
             print(f"Pomiar nieudany: {e}")
