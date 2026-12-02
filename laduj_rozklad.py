@@ -20,14 +20,6 @@ def czytaj(zip_plik, nazwa):
         return list(csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")))
 
 
-def na_sekundy(hhmmss):
-    """'25:10:00' -> liczba sekund od północy dnia rozkładowego (GTFS pozwala na godziny > 24)."""
-    if not hhmmss:
-        return None
-    h, m, sek = (int(x) for x in hhmmss.strip().split(":"))
-    return h * 3600 + m * 60 + sek
-
-
 def main():
     with psycopg2.connect(os.environ["DATABASE_URL"]) as conn, conn.cursor() as cur:
         for zrodlo, url in ROZKLADY.items():
@@ -49,17 +41,6 @@ def main():
             execute_values(cur, """INSERT INTO przystanki VALUES %s ON CONFLICT (zrodlo, stop_id)
                 DO UPDATE SET nazwa = EXCLUDED.nazwa, lat = EXCLUDED.lat, lon = EXCLUDED.lon""", przystanki)
             print(f"{zrodlo}: {len(linie)} linii, {len(kursy)} kursów, {len(przystanki)} przystanków")
-
-            # Tramwaje nie podają gotowego opóźnienia, więc potrzebujemy ich rozkładu godzinowego
-            if zrodlo == "T":
-                godziny = [
-                    (r["trip_id"], r["stop_id"], int(r["stop_sequence"]),
-                     na_sekundy(r.get("arrival_time")), na_sekundy(r.get("departure_time")))
-                    for r in czytaj(z, "stop_times.txt")
-                ]
-                cur.execute("TRUNCATE rozklad_t")
-                execute_values(cur, "INSERT INTO rozklad_t VALUES %s ON CONFLICT DO NOTHING", godziny, page_size=5000)
-                print(f"T: {len(godziny)} godzin odjazdów w rozkładzie")
 
 
 if __name__ == "__main__":
