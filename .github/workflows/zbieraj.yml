@@ -6,7 +6,7 @@ on:
   workflow_dispatch:           # przycisk "Run workflow" do ręcznego uruchomienia
 
 # Uruchomienia ustawiają się w kolejce zamiast działać równocześnie.
-# Każde robi 5 pomiarów co 10 minut (ok. 45 min), więc kolejne przejmuje pałeczkę.
+# Każde robi 17 pomiarów co 10 minut (ok. 2 h 45 min), więc kolejne przejmuje pałeczkę.
 concurrency:
   group: zbieraj
   cancel-in-progress: false
@@ -14,7 +14,7 @@ concurrency:
 jobs:
   zbieraj:
     runs-on: ubuntu-latest
-    timeout-minutes: 58
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,9 +31,9 @@ jobs:
           fi
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-      - name: Zapisz opóźnienia (5 pomiarów co 10 minut)
-        run: python -u zbieraj.py
+      - name: Zapisz opóźnienia (17 pomiarów co 10 minut)
+        run: python -u zbieraj.py   # -u: log widać na bieżąco, a nie dopiero na końcu
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          POWTORZENIA: "5"
+          POWTORZENIA: "17"
           PRZERWA_SEK: "600"
