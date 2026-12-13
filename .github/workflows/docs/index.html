@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Krakowska komunikacja pod lupą – case study</title>
+<meta name="claude:search" content="Studium przypadku projektu analizy danych: automatyczne zbieranie opóźnień autobusów i tramwajów w Krakowie, analiza w SQL i PostGIS oraz mapa korków. Strona opisuje architekturę, wyniki, osiem problemów z danymi i sposób ich rozwiązania, użyte narzędzia i pracę z AI. Portfolio analityka danych, case study do CV.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#000);--ink:light-dark(#0b0b0b,#f1f1f1);--mute:light-dark(#555,#a9a9a9);--line:light-dark(#e4e4e4,#262626);--mint:#b8f5d0;--band:light-dark(#b8f5d0,#000);--bandink:light-dark(#0b0b0b,#b8f5d0);--card:light-dark(#f6f6f6,#111)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,.num{font-family:"Space Grotesk",system-ui,sans-serif;line-height:1.08}
+h2{font-size:clamp(26px,3.4vw,36px);margin:0 0 10px}
+.wrap{max-width:1180px;margin:0 auto;padding:0 20px}
+section{padding:46px 0}
+.lead{color:var(--mute);max-width:68ch;margin:0 0 22px}
+a{color:inherit}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body>
+
+<style>
+header{background:var(--band);color:var(--bandink);padding:40px 0 34px}
+header .kick{font-size:15px;margin:0 0 10px}
+header h1{font-size:clamp(34px,5.4vw,54px);margin:0 0 14px;max-width:20ch;font-weight:700}
+header p.sub{max-width:62ch;margin:0;font-size:17px}
+.links{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
+.links a{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border:1.5px solid currentColor;border-radius:8px;text-decoration:none;font-weight:600}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:14px 26px;margin-top:28px;border-top:1px solid currentColor;padding-top:16px}
+.num{font-size:40px;font-weight:700}
+.figs span{display:block;font-size:14px;margin-top:4px}
+</style>
+<header><div class="wrap">
+<p class="kick">Projekt portfolio · analiza danych i automatyzacja · grudzień 2026</p>
+<h1>Krakowska komunikacja pod lupą</h1>
+<p class="sub">Zbudowałem system, który co 10 minut zapisuje opóźnienia wszystkich autobusów i tramwajów w Krakowie, i na jego podstawie pokazałem, gdzie komunikacja miejska stoi w korkach. Najwięcej pracy nie wymagało zbieranie danych, tylko sprawienie, żeby mówiły prawdę.</p>
+<div class="links"><a href="https://github.com/dew-g/krakow-komunikacja">Kod na GitHubie</a></div>
+<div class="figs">
+<div><div class="num">~145</div><span>pomiarów dziennie, każdy dla wszystkich kursów w trasie</span></div>
+<div><div class="num">95–96%</div><span>kursów z ustalonym opóźnieniem (na starcie: 3% w autobusach MPK)</span></div>
+<div><div class="num">5 672</div><span>odcinków tras przeanalizowanych i narysowanych po ulicach</span></div>
+<div><div class="num">8</div><span>problemów z danymi wykrytych i rozwiązanych, opisanych niżej</span></div>
+</div>
+</div></header>
+
+<style>
+.hero{background:#05080c;padding:0}
+.hero img{display:block;width:100%;height:auto}
+.cap{font-size:14px;color:var(--mute);padding:10px 0 0}
+</style>
+<section class="hero"><img src="mapa-krakow.jpg" alt="Mapa Krakowa: sieć tras autobusów i tramwajów pokolorowana od niebieskiego (płynna jazda) do czerwonego (korek)"></section>
+<div class="wrap"><p class="cap">Mapa sieci tras: kolor to strata minut na kilometr, od niebieskiego (płynnie) do czerwonego (pojazdy stoją). Wizualizacja: kepler.gl, przebiegi tras z GTFS wycięte w PostGIS.</p></div>
+
+<style>
+.finds{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:16px}
+.find{background:var(--card);border-radius:12px;padding:18px}
+.find b{font-family:"Space Grotesk",sans-serif;font-size:22px;display:block;line-height:1.15;margin-bottom:6px}
+.find p{margin:0;color:var(--mute);font-size:15px}
+</style>
+<section><div class="wrap">
+<h2>Co wyszło z danych</h2>
+<p class="lead">Wyniki z pierwszych 10 dni pomiarów (3–12 grudnia 2026). Główna miara to mediana, bo opóźnienia mają rozkład prawoskośny i średnią zawyżają pojedyncze skrajności.</p>
+<div class="finds">
+<div class="find"><b>Linie 3xx spóźniają się najbardziej</b><p>4 z 10 najgorszych linii to 3xx (307, 301, 304, 310): mediana 4–4,7 min, a co dziesiąty pomiar powyżej 18–27 min. Wynik był stabilny przed i po poprawkach metody.</p></div>
+<div class="find"><b>Najgorzej jest o 17:00</b><p>Dla prawie wszystkich najbardziej spóźnionych linii najgorsza godzina to popołudniowy szczyt, a nie poranny.</p></div>
+<div class="find"><b>Tramwaje są punktualniejsze</b><p>Mediana opóźnienia tramwajów ok. 1,9 min wobec ok. 3,8 min dla autobusów (wstępny pomiar z 12 godzin danych).</p></div>
+<div class="find"><b>Gdzie komunikacja stoi</b><p>Aleje Trzech Wieszczów, ul. Zwierzyniecka przy Salwatorze, odcinek Krowodrza – Nowy Kleparz, ul. Karmelicka oraz rejon Grzegórzeckiej i Stoczniowców.</p></div>
+</div>
+<figure style="margin:22px 0 0"><img src="mapa-centrum.jpg" alt="Przybliżenie mapy na centrum Krakowa z czerwonymi odcinkami przy Salwatorze i Nowym Kleparzu" style="width:100%;height:auto;border-radius:12px;display:block"><figcaption class="cap">Centrum: czerwone odcinki przy Salwatorze, na Karmelickiej i w stronę Nowego Kleparza; pomarańczowe Aleje.</figcaption></figure>
+</div></section>
+
+<style>
+.flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:10px;counter-reset:s}
+.step{border-top:3px solid var(--ink);padding:12px 2px 0}
+.step b{font-family:"Space Grotesk",sans-serif;font-size:18px;display:block}
+.step p{margin:4px 0 0;font-size:14.5px;color:var(--mute)}
+</style>
+<section style="background:var(--card)"><div class="wrap">
+<h2>Jak to działa</h2>
+<p class="lead">Całość działa w chmurze, za darmo i bez mojego komputera.</p>
+<div class="flow">
+<div class="step"><b>Źródło</b><p>Otwarte dane ZTP Kraków: rozkład GTFS i dane na żywo GTFS-Realtime (Protocol Buffers).</p></div>
+<div class="step"><b>Zbieranie</b><p>Python w GitHub Actions: 17 pomiarów co 10 minut w jednym uruchomieniu, kolejka uruchomień bez przerw.</p></div>
+<div class="step"><b>Baza</b><p>PostgreSQL w Supabase, Row Level Security, sekret z hasłem w GitHub Actions.</p></div>
+<div class="step"><b>Czyszczenie</b><p>Widoki SQL z regułami anomalii; surowe dane zostają nietknięte.</p></div>
+<div class="step"><b>Analiza</b><p>SQL: funkcje okna (LAG, RANK), percentyle, CTE. PostGIS: odcinki po ulicach.</p></div>
+<div class="step"><b>Wizualizacja</b><p>Mapa w kepler.gl, rankingi i wykresy; dalej dashboard w Power BI.</p></div>
+</div>
+</div></section>
+
+<style>
+.probs{display:grid;gap:14px}
+.prob{display:grid;grid-template-columns:52px minmax(0,1fr);gap:0 16px;padding:18px 0;border-bottom:1px solid var(--line)}
+.prob .n{font-family:"Space Grotesk",sans-serif;font-size:30px;font-weight:700;line-height:1}
+.prob h3{font-size:21px;margin:0 0 8px}
+.prob dl{display:grid;grid-template-columns:150px minmax(0,1fr);gap:4px 14px;margin:0;font-size:15.5px}
+.prob dt{color:var(--mute)}
+.prob dd{margin:0}
+.prob .ef{background:var(--band);color:var(--bandink);padding:1px 6px;border-radius:4px}
+@media(max-width:600px){.prob dl{grid-template-columns:1fr}.prob dt{margin-top:6px}.prob{grid-template-columns:36px minmax(0,1fr)}}
+</style>
+<section><div class="wrap">
+<h2>Problemy i jak na nie zareagowałem</h2>
+<p class="lead">Każdy z tych problemów zmieniłby wnioski, gdybym go nie wyłapał. Zasada, której się trzymałem: zanim zmienię kod, sprawdzam hipotezę na danych.</p>
+<div class="probs" id="probs"></div>
+</div></section>
+
+<style>
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:28px}
+.tags{display:flex;flex-wrap:wrap;gap:8px}
+.tags span{padding:6px 12px;border-radius:999px;border:1px solid var(--line);font-size:14.5px}
+ul.clean{padding-left:20px;margin:8px 0 0}ul.clean li{margin-bottom:8px}
+</style>
+<section style="background:var(--card)"><div class="wrap two">
+<div><h2>Narzędzia i umiejętności</h2>
+<div class="tags">
+<span>SQL (PostgreSQL)</span><span>funkcje okna: LAG, RANK, COUNT OVER</span><span>PERCENTILE_CONT, mediana, p90</span><span>CTE, widoki</span><span>PostGIS</span><span>Python</span><span>GTFS / GTFS-Realtime</span><span>GitHub Actions</span><span>Supabase</span><span>Row Level Security</span><span>kepler.gl</span><span>czyszczenie danych</span><span>wykrywanie anomalii</span><span>praca z AI</span>
+</div></div>
+<div><h2>Jak pracowałem z AI</h2>
+<p style="margin:0">Projekt powstał we współpracy z AI (Claude) i to jest świadoma część projektu.</p>
+<ul class="clean">
+<li><b>Ja:</b> wybór tematu i pytań, konfiguracja infrastruktury (Supabase, GitHub, sekrety), uruchamianie i weryfikacja zapytań, diagnoza problemów na podstawie logów i wyników, hipotezy z wiedzy o mieście (postoje na pętlach) i decyzje metodologiczne.</li>
+<li><b>AI:</b> kod w Pythonie i zapytania SQL na podstawie mojego opisu problemu oraz wyjaśnienia, jak działa każdy fragment.</li>
+<li><b>Zasada:</b> nie wdrażam niczego, czego nie umiem wytłumaczyć własnymi słowami.</li>
+</ul></div>
+</div></section>
+
+<style>
+footer{padding:40px 0 56px}
+footer p{max-width:68ch;margin:0 0 10px}
+</style>
+<footer><div class="wrap">
+<h2>Co dalej</h2>
+<p>Zbieranie trwa. Kolejne kroki: porównanie map porannego i popołudniowego szczytu, animacja korków w ciągu doby, dashboard w Power BI i cotygodniowy raport generowany przez AI.</p>
+<p style="color:var(--mute);font-size:14px">Dane: Zarząd Transportu Publicznego w Krakowie (GTFS, GTFS-Realtime). Wyniki dotyczą okresu 3–12 grudnia 2026 i mają charakter wstępny.</p>
+</div></footer>
+
+<script>
+{
+const P=[
+['Tramwaje nie podawały opóźnienia','Test w SQL: 0 z 6 295 pomiarów tramwajów miało opóźnienie. Podgląd surowych danych pokazał, że feed tramwajów podaje tylko prognozowaną godzinę przyjazdu.','Opóźnienie liczone samodzielnie: prognoza minus godzina z rozkładu, z obsługą kursów po północy (godziny typu 25:10).','Tramwaje: z 0% do 86–89% pomiarów z opóźnieniem.'],
+['Ukryte zera zaniżały średnią','W surowych danych były kursy, które jeszcze nie wyruszyły; zawsze miały „0 min”, bo to tylko rozkład.','Zapisuję tylko najbliższy przystanek, którego pojazd jeszcze nie minął, i pomijam kursy na pierwszym przystanku. Zanieczyszczone pomiary usunąłem i zbieranie zacząłem od nowa.','Dane opisują pojazdy w trasie, a nie rozkład.'],
+['Harmonogram co 2 godziny zamiast co 10 minut','Zapytanie o liczbę pomiarów w każdej godzinie: ok. 12 pomiarów na dobę zamiast 144. Darmowy harmonogram GitHuba opóźnia i pomija zadania.','Jedno uruchomienie robi 17 pomiarów co 10 minut, a kolejka (concurrency) sprawia, że następne przejmuje pracę bez przerwy.','Z ok. 12 do 140–148 pomiarów na dobę, bez dziur.'],
+['Autobusy MPK: opóźnienie tylko w 3% pomiarów','Sprawdziłem hipotezę „to przez noc” zapytaniem dla porannego szczytu: dalej 3%. Log z podglądem pokazał, że autobusy w trasie podają tylko godzinę.','Liczenie z rozkładu jak dla tramwajów. Rozkład autobusów ma ok. 2 mln wierszy i nie zmieściłby się w darmowej bazie (500 MB), więc skrypt trzyma go w pamięci.','Z 3% do ok. 100%.'],
+['Średnia 9,2 min a mediana 4,2 min','Skrajne wartości, np. autobus „2,5 h przed czasem”. Grupa kontrolna: tam, gdzie opóźnienie podaje przewoźnik, skrajności nie było wcale.','Reguły anomalii w widokach SQL: zakres −10…+60 min oraz pojazdy stojące przy jednym przystanku 20+ min (funkcja okna). Główna miara: mediana i 90. percentyl.','Pojazdy stojące: 0,2% w grupie kontrolnej, 3,1% w autobusach MPK, 8,3% w tramwajach; wszystkie odfiltrowane i zachowane osobno.'],
+['Postoje na pętlach wyglądały jak korki','Moja hipoteza z obserwacji listy najgorszych odcinków: wiele kończyło się na pętlach. Test na danych: przyrost opóźnienia przy dojeździe do pętli 2,81 min wobec 0,94 min w trakcie trasy.','Pętle rozpoznawane z rozkładu (pierwszy i ostatni przystanek kursu), dla całej linii i po nazwie przystanku, bo pętla ma osobne stanowiska, a pomiary pochodzą z różnych wersji rozkładu.','Ranking linii się zmienił: np. linia 714 wypadła z top 10, a linie 3xx zostały na szczycie.'],
+['Mapa rysowała odcinki na skróty','Linie między przystankami przecinały pola i rzeki, a odcinki o różnej długości nie były porównywalne.','PostGIS: wycinanie fragmentu trasy z GTFS (ST_LineSubstring), nowa miara „strata minut na kilometr” i średnia prędkość; nakładające się odcinki pocięte na kawałki ok. 100 m i uśrednione ważone liczbą przejazdów.','500 z 500 odcinków dopasowanych do rzeczywistych tras; mapa pokazuje typowy przejazd, a nie najgorszy kurs.'],
+['Limit czasu zapytań w bazie','Zapytanie do mapy całej sieci przekraczało limit czasu edytora SQL w Supabase.','Podział na dwa kroki: zapis wyników pośrednich do tabeli i osobne cięcie na kawałki, z tańszymi obliczeniami w stopniach zamiast metrów.','Mapa całej sieci (kilkadziesiąt tysięcy kawałków) liczy się w limicie.']
+];
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+document.getElementById('probs').innerHTML=P.map((p,i)=>'<div class="prob"><div class="n">'+(i+1)+'</div><div><h3>'+esc(p[0])+'</h3><dl><dt>Jak to wyszło</dt><dd>'+esc(p[1])+'</dd><dt>Co zrobiłem</dt><dd>'+esc(p[2])+'</dd><dt>Efekt</dt><dd><span class="ef">'+esc(p[3])+'</span></dd></dl></div></div>').join('');
+}
+</script>
+</body></html>
